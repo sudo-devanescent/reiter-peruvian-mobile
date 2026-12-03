@@ -1,0 +1,77 @@
+# Containerfile del backend Reiter (FastAPI + YOLO Ultralytics + SQLite + dashboard estático).
+# Contexto de build: la carpeta backend/  ->  podman build -t localhost/reiter-api:0.1.0 -f backend/Containerfile backend/
+#
+# Base: python:3.12-slim-bookworm. El README del proyecto exige Python 3.10-3.12 (no 3.13+),
+# y slim (glibc) es necesario porque los wheels de torch/opencv no sirven en Alpine (musl).
+# Par CPU más reciente con wheel cp312 manylinux en download.pytorch.org/whl/cpu:
+# torch 2.15.0 existe, pero torchvision 0.30 no; el último torchvision CPU es 0.29.1,
+# que declara torch>=2.14.0. Se usa el par 2.14.1 + 0.29.1 (ambos +cpu).
+ARG TORCH_VERSION=2.14.1
+ARG TORCHVISION_VERSION=0.29.1
+
+# ───────────── Etapa 1: dependencias ─────────────
+FROM docker.io/library/python:3.12-slim-bookworm AS builder
+ARG TORCH_VERSION
+ARG TORCHVISION_VERSION
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN python -m venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+WORKDIR /build
+
+# 1) PyTorch solo-CPU. Sin esto, pip descarga torch con CUDA (varios GB) que no se usa:
+#    el servidor hace inferencia en CPU. Capa propia: es la más pesada y casi nunca cambia.
+RUN pip install --index-url https://download.pytorch.org/whl/cpu \
+        "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}"
+
+# 2) Resto de dependencias (requirements.txt del proyecto + versiones fijadas en constraints.txt).
+#    ultralytics arrastra opencv-python (con GUI) y el proyecto pide opencv-python-headless:
+#    ambos escriben el mismo paquete cv2, así que se deja solo el headless (sin libGL).
+COPY requirements.txt constraints.txt ./
+RUN pip install -r requirements.txt -c constraints.txt \
+ && pip uninstall -y opencv-python \
+ && pip install --no-deps --force-reinstall -c constraints.txt opencv-python-headless
+
+# ───────────── Etapa 2: runtime ─────────────
+FROM docker.io/library/python:3.12-slim-bookworm AS runtime
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PATH=/opt/venv/bin:$PATH \
+    HOME=/tmp \
+    YOLO_CONFIG_DIR=/tmp/Ultralytics \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    YOLO_AUTOINSTALL=false \
+    YOLO_OFFLINE=true \
+    MODEL_PATH=/app/models/best.pt \
+    CONF_THRESHOLD=0.35 \
+    IMG_SIZE=640
+
+# libgomp1 / libglib2.0-0: librerías de sistema que suelen necesitar torch y cv2 en imágenes slim.
+# El smoke test de más abajo hace fallar el build si faltara alguna otra.
+# hadolint ignore=DL3008
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libgomp1 libglib2.0-0 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 app \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app
+
+COPY --from=builder /opt/venv /opt/venv
+
+# El código resuelve rutas relativas a /app: BASE = /app, y escribe en /app/data y /app/uploads.
+WORKDIR /app
+COPY --chown=10001:10001 app ./app
+COPY --chown=10001:10001 dashboard ./dashboard
+# Directorios con estado (se montan como volúmenes). Se crean con dueño 10001 para que un
+# volumen vacío herede ese dueño. models/ NO lleva best.pt: se monta aparte.
+RUN mkdir -p models data uploads/original uploads/annotated \
+ && chown -R 10001:10001 models data uploads \
+ && python -m compileall -q app
+
+USER 10001:10001
+
+# Smoke test: falla el build si faltan librerías nativas o hay conflicto de paquetes.
+RUN python -c "import cv2, PIL, fastapi, uvicorn, ultralytics; print('cv2', cv2.__version__)" \
+ && rm -rf /tmp/Ultralytics /tmp/matplotlib
+
+EXPOSE 8000
+# UN solo worker: SQLite (un escritor) y el modelo YOLO en memoria con un lock por proceso.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

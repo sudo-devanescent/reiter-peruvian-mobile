@@ -1,0 +1,20 @@
+# Contexto de build = backend/. Solo hacen falta requirements.txt, constraints.txt, app/ y dashboard/.
+.git
+.venv/
+**/__pycache__/
+*.pyc
+# Estado y artefactos locales (no deben entrar nunca en la imagen)
+data/
+uploads/
+runs/
+models/*.pt
+*.db
+.env
+.env.*
+# No se usan en runtime
+colab/
+dataset/
+train.py
+iniciar_servidor.ps1
+Containerfile
+.containerignore
