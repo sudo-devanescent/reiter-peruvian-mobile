@@ -66,6 +66,20 @@ Ejecutar: `flutter run`. Si ya tienes tu carpeta `mobile` con `android/` e `ios/
   Redes de instituciones suelen aislar dispositivos: usar hotspot del celular o USB.
 - **Emulador Android:** `http://10.0.2.2:8000`.
 
+## 5. Despliegue en contenedores
+El backend se empaqueta en una única imagen (`localhost/reiter-api:0.1.0`) que corre como UID 10001
+con sistema de ficheros de solo lectura y volúmenes para `data/`, `uploads/` y `models/`. El modelo
+`best.pt` no se incluye en la imagen ni en git: se copia al volumen `reiter-models`.
+
+```bash
+podman build -t localhost/reiter-api:0.1.0 -f backend/Containerfile backend/
+podman kube play --publish 8000:8000 k8s/reiter.yaml     # Podman local
+kubectl apply -f k8s/reiter.yaml -f k8s/reiter-k3s.yaml  # k3s + Ingress Traefik
+```
+
+Comandos completos (incluido el despliegue en k3s y la limpieza): [docs/COMANDOS.md](docs/COMANDOS.md).
+Decisiones de arquitectura y validaciones: [docs/PROPUESTA.md](docs/PROPUESTA.md).
+
 ## Limitaciones conocidas
 - Sin modelo entrenado no hay detección; la calidad depende de fotos y etiquetas (≥150 cuadros por clase para prototipo).
 - Captura recomendada: fondo liso mate, luz difusa constante, frutas separadas, objeto de referencia de tamaño.
