@@ -1,0 +1,150 @@
+# Manifiesto BASE, portable: `podman kube play` y k3s (kubectl apply).
+# Subconjunto común: ConfigMap + PersistentVolumeClaim + Deployment (1 réplica).
+# No lleva Service/Ingress (ver reiter-k3s.yaml). Sin namespace en los metadatos (en k3s se pasa con -n).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reiter-config
+  labels:
+    app: reiter-api
+data:
+  # Nombres leídos por backend/app/detector.py
+  CONF_THRESHOLD: "0.35"
+  IMG_SIZE: "640"                      # debe coincidir con el imgsz del entrenamiento
+  MODEL_PATH: "/app/models/best.pt"
+  # torch usa todos los núcleos visibles aunque el límite de CPU sea menor; se alinea con limits.cpu
+  OMP_NUM_THREADS: "2"
+---
+# Secret: la aplicación NO usa secretos hoy (sin auth, sin APIs de terceros, SQLite local).
+# Cuando se añada autenticación/BD externa, descomentar, rellenar y añadir en el contenedor:
+#   envFrom: [{secretRef: {name: reiter-secret}}]
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: reiter-secret
+# type: Opaque
+# stringData:
+#   EJEMPLO_TOKEN: "cambiar"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reiter-data            # /app/data -> inspections.db (SQLite)
+  labels:
+    app: reiter-api
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reiter-uploads         # /app/uploads -> fotos originales y anotadas (crecen sin límite)
+  labels:
+    app: reiter-api
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reiter-models          # /app/models -> best.pt (no está en el repo ni en la imagen)
+  labels:
+    app: reiter-api
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reiter-api
+  labels:
+    app: reiter-api
+spec:
+  replicas: 1                  # SQLite + volúmenes RWO: no escalar horizontalmente
+  strategy:
+    type: Recreate             # nunca dos pods a la vez sobre la misma base SQLite
+  selector:
+    matchLabels:
+      app: reiter-api
+  template:
+    metadata:
+      labels:
+        app: reiter-api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: api
+          image: localhost/reiter-api:0.1.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: reiter-config
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 768Mi
+            limits:
+              cpu: "2"
+              memory: 3Gi
+          # /health no carga el modelo (carga perezosa): responde aunque best.pt aún no esté copiado.
+          # Probes tipo exec con python: no dependen de curl/wget ni del soporte httpGet de podman.
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: uploads
+              mountPath: /app/uploads
+            - name: models
+              mountPath: /app/models
+            - name: reiter-tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: reiter-data
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: reiter-uploads
+        - name: models
+          persistentVolumeClaim:
+            claimName: reiter-models
+        - name: reiter-tmp
+          emptyDir: {}

@@ -1,0 +1,41 @@
+# Variante k3s: SE APLICA JUNTO a reiter.yaml (kubectl apply -f reiter.yaml -f reiter-k3s.yaml).
+# Solo añade lo que podman no necesita: Service + Ingress de Traefik.
+# StorageClass: los PVC de reiter.yaml no fijan storageClassName; k3s usa su clase por defecto
+# (local-path), así que no hace falta ningún cambio.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reiter-api
+  labels:
+    app: reiter-api
+spec:
+  type: ClusterIP
+  selector:
+    app: reiter-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: reiter-api
+  labels:
+    app: reiter-api
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web   # solo HTTP (la app móvil usa http://)
+spec:
+  ingressClassName: traefik
+  rules:
+    # Sin "host": responde en http://IP-DEL-NODO/ (útil para el celular en pruebas).
+    # Para un dominio, añadir:  - host: reiter.local
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: reiter-api
+                port:
+                  name: http
